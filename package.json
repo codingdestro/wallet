@@ -1,6 +1,6 @@
 {
   "name": "@codingdestro/wallet",
-  "version": "0.2.0",
+  "version": "0.3.4-0",
   "description": "A Node.js CLI wallet tool template",
   "type": "module",
   "main": "./dist/index.js",
@@ -14,7 +14,10 @@
     "build": "tsup",
     "dev": "tsup --watch",
     "test": "bun test",
-    "prepublishOnly": "npm run build"
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "prepublishOnly": "npm run typecheck && npm run build"
   },
   "keywords": [
     "cli",
@@ -30,6 +33,7 @@
     "picocolors": "^1.0.1"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^20.14.9",
     "tsup": "^8.1.0",
     "typescript": "^5.5.2"

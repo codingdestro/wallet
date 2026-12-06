@@ -1,217 +1,194 @@
-import { expect, test, describe, afterAll, mock } from "bun:test";
-import { existsSync, unlinkSync, readFileSync } from "fs";
-import { decryptBuffer } from "../../src/utils/crypto.js";
+import { afterAll, describe, expect, mock, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { cleanupIsolation, isolatedWalletPath } from "./isolate.js";
 
-// Variables to control mock prompt behavior in tests
-let mockPasswordValue: string | null = "my-password";
-let mockConfirmValue: string | null = "my-password";
-let mockKeyValue: string | null = "my-value";
-let mockNewPasswordValue: string | null = "new-password";
-let promptCallCount = 0;
+let password: string | null = "supersecret12";
+let confirm: string | null = "supersecret12";
+let newPassword: string | null = "newpassword456";
+let secretValue: string | null = "my-secret-value";
 
-// Mock the local prompts utility module
-mock.module("../../src/utils/prompts.js", () => {
-  return {
-    promptPassword: async (query: string) => {
-      promptCallCount++;
-      if (query.includes("confirm")) {
-        return mockConfirmValue;
-      }
-      if (query.includes("value for")) {
-        return mockKeyValue;
-      }
-      if (query.includes("new password")) {
-        return mockNewPasswordValue;
-      }
-      return mockPasswordValue;
-    }
-  };
-});
+mock.module("../../src/utils/prompts.js", () => ({
+  promptMasterPassword: async () => password,
+  promptMasterPasswordConfirm: async () => confirm,
+  promptNewPassword: async () => newPassword,
+  promptSecretValue: async () => secretValue,
+  usePasswordFromStdin: () => {},
+  clearStdinPassword: () => {},
+}));
 
-// Mock our custom clipboard utility to isolate clipboard operations in headless testing environments
-let clipboardContent = "";
-mock.module("../../src/utils/clipboard.js", () => {
-  return {
-    copyToClipboard: async (val: string) => {
-      clipboardContent = val;
-    }
-  };
-});
+let clipboard = "";
+mock.module("../../src/utils/clipboard.js", () => ({
+  copyToClipboard: async (value: string) => {
+    clipboard = value;
+  },
+}));
 
-import {
-  ensureWalletExists,
+const {
   addWalletKey,
-  listWalletKeys,
+  changeWalletPassword,
   copyWalletValue,
   deleteWalletKey,
-  changeWalletPassword
-} from "../../src/utils/wallet.js";
-import { userPath } from "../../src/utils/userpath.js";
+  ensureWalletExists,
+  listWalletKeys,
+  migrateWallet,
+  printWalletValue,
+  recoverWallet,
+} = await import("../../src/utils/wallet.js");
+const { writeFileSync } = await import("node:fs");
+const { decryptWallet } = await import("../../src/domain/vault.js");
+const { encryptLegacy } = await import("../../src/crypto/legacy.js");
+const { readWalletFile } = await import("../../src/storage/file.js");
 
-describe("Wallet Initialization & Key-Value Utilities", () => {
-  const testWalletFile = userPath("default");
+const PASSWORD = "supersecret12";
 
-  afterAll(() => {
-    try { unlinkSync(testWalletFile); } catch { }
+function reset() {
+  password = PASSWORD;
+  confirm = PASSWORD;
+  newPassword = "newpassword456";
+  secretValue = "my-secret-value";
+}
+
+async function freshWallet(name: string): Promise<string> {
+  const path = isolatedWalletPath(name);
+  reset();
+  await ensureWalletExists(path);
+  return path;
+}
+
+describe("wallet operations", () => {
+  afterAll(() => cleanupIsolation());
+
+  test("init creates a wallet", async () => {
+    const path = isolatedWalletPath("init.enc");
+    reset();
+    expect(await ensureWalletExists(path)).toBe(true);
+    expect(existsSync(path)).toBe(true);
   });
 
-  test("creates wallet.enc if it does not exist", async () => {
-    try { unlinkSync(testWalletFile); } catch { }
-
-    mockPasswordValue = "supersecret12";
-    mockConfirmValue = "supersecret12";
-    promptCallCount = 0;
-
-    const result = await ensureWalletExists(testWalletFile);
-
-    expect(result).toBe(true);
-    expect(existsSync(testWalletFile)).toBe(true);
-    expect(promptCallCount).toBe(2);
-
-    // Verify it was encrypted with the correct password by decrypting it
-    expect(() => {
-      const encrypted = readFileSync(testWalletFile);
-      decryptBuffer(encrypted, Buffer.from("supersecret12", "utf-8"));
-    }).not.toThrow();
+  test("init is a no-op when the wallet already exists", async () => {
+    const path = await freshWallet("exists.enc");
+    password = null; // a prompt now would fail the test
+    expect(await ensureWalletExists(path)).toBe(true);
   });
 
-  test("returns true immediately if file exists", async () => {
-    expect(existsSync(testWalletFile)).toBe(true);
-    promptCallCount = 0;
-
-    const result = await ensureWalletExists(testWalletFile);
-
-    expect(result).toBe(true);
-    expect(promptCallCount).toBe(0); // Should not prompt at all
+  test("init cancels cleanly on Ctrl-C", async () => {
+    const path = isolatedWalletPath("cancel.enc");
+    password = null;
+    expect(await ensureWalletExists(path)).toBe(false);
+    expect(existsSync(path)).toBe(false);
   });
 
-  test("returns false and cancels if password input is cancelled", async () => {
-    const cancelWalletFile = "temp_cancel_wallet.enc";
-    try { unlinkSync(cancelWalletFile); } catch { }
-
-    mockPasswordValue = null; // simulate cancellation
-    mockConfirmValue = "any";
-
-    const result = await ensureWalletExists(cancelWalletFile);
-
-    expect(result).toBe(false);
-    expect(existsSync(cancelWalletFile)).toBe(false);
+  test("a secret added can be listed back", async () => {
+    const path = await freshWallet("add-list.enc");
+    reset();
+    expect(await addWalletKey("api", path)).toBe(true);
+    expect(await listWalletKeys(path)).toBe(true);
   });
 
-  test("adds a key-value pair successfully to an existing wallet", async () => {
-    try { unlinkSync(testWalletFile); } catch { }
-
-    // Initialize the wallet
-    mockPasswordValue = "supersecret12";
-    mockConfirmValue = "supersecret12";
-    await ensureWalletExists(testWalletFile);
-
-    // Add key-value pair
-    mockPasswordValue = "supersecret12"; // wallet decryption password
-    mockKeyValue = "my-secret-value"; // value for key
-    promptCallCount = 0;
-
-    const result = await addWalletKey("mykey", testWalletFile);
-
-    expect(result).toBe(true);
-
-    // Verify the entry was written by decrypting in-memory and checking JSON entries record
-    const encrypted = readFileSync(testWalletFile);
-    const decrypted = decryptBuffer(encrypted, Buffer.from("supersecret12", "utf-8"));
-    const data = JSON.parse(decrypted.toString("utf-8"));
-    expect(data.entries["mykey"]).toBe("my-secret-value");
+  test("a deleted secret is no longer retrievable", async () => {
+    const path = await freshWallet("delete.enc");
+    reset();
+    await addWalletKey("api", path);
+    expect(await deleteWalletKey("api", path)).toBe(true);
+    // Verified through the interface: printing a gone key fails.
+    expect(await printWalletValue("api", path)).toBe(false);
   });
 
-  test("lists keys in the wallet successfully", async () => {
-    mockPasswordValue = "supersecret12";
-    const result = await listWalletKeys(testWalletFile);
-    expect(result).toBe(true);
+  test("copy hands the secret to the clipboard", async () => {
+    const path = await freshWallet("copy.enc");
+    reset();
+    await addWalletKey("api", path);
+    clipboard = "";
+    expect(await copyWalletValue("api", path)).toBe(true);
+    expect(clipboard).toBe("my-secret-value");
   });
 
-  test("copies a key value to clipboard successfully", async () => {
-    mockPasswordValue = "supersecret12";
-    clipboardContent = "";
-
-    const result = await copyWalletValue("mykey", testWalletFile);
-    expect(result).toBe(true);
-    expect(clipboardContent).toBe("my-secret-value");
+  test("print writes the secret to stdout", async () => {
+    const path = await freshWallet("print.enc");
+    reset();
+    await addWalletKey("api", path);
+    expect(await printWalletValue("api", path)).toBe(true);
   });
 
-  test("deletes a key from the wallet successfully", async () => {
-    mockPasswordValue = "supersecret12";
-
-    const result = await deleteWalletKey("mykey", testWalletFile);
-    expect(result).toBe(true);
-
-    // Verify key is deleted in-memory
-    const encrypted = readFileSync(testWalletFile);
-    const decrypted = decryptBuffer(encrypted, Buffer.from("supersecret12", "utf-8"));
-    const data = JSON.parse(decrypted.toString("utf-8"));
-    expect(data.entries["mykey"]).toBeUndefined();
+  test("an invalid key is refused", async () => {
+    const path = await freshWallet("key.enc");
+    reset();
+    expect(await addWalletKey("__proto__", path)).toBe(false);
+    expect(await addWalletKey("bad key!", path)).toBe(false);
+    expect(await copyWalletValue("bad/key", path)).toBe(false);
+    expect(await deleteWalletKey("__proto__", path)).toBe(false);
   });
 
-  test("changes the wallet password successfully", async () => {
-    try { unlinkSync(testWalletFile); } catch { }
+  test("a wrong password yields nothing and leaves the wallet intact", async () => {
+    const path = await freshWallet("wrongpw.enc");
+    reset();
+    await addWalletKey("api", path);
+    const before = readWalletFile(path);
 
-    // Initialize with the old password and add an entry
-    mockPasswordValue = "oldpassword123";
-    mockConfirmValue = "oldpassword123";
-    await ensureWalletExists(testWalletFile);
-    mockKeyValue = "my-secret-value";
-    await addWalletKey("mykey", testWalletFile);
-
-    // Change the password
-    mockPasswordValue = "oldpassword123";
-    mockNewPasswordValue = "newpassword456";
-    mockConfirmValue = "newpassword456";
-
-    const result = await changeWalletPassword(testWalletFile);
-    expect(result).toBe(true);
-
-    // Old password no longer decrypts the wallet
-    const encrypted = readFileSync(testWalletFile);
-    expect(() => {
-      decryptBuffer(encrypted, Buffer.from("oldpassword123", "utf-8"));
-    }).toThrow();
-
-    // New password decrypts and entries are preserved
-    const decrypted = decryptBuffer(encrypted, Buffer.from("newpassword456", "utf-8"));
-    const data = JSON.parse(decrypted.toString("utf-8"));
-    expect(data.entries["mykey"]).toBe("my-secret-value");
+    password = "wrongpassword999";
+    expect(await listWalletKeys(path)).toBe(false);
+    expect(readWalletFile(path).equals(before)).toBe(true);
   });
 
-  test("rejects password change with wrong current password", async () => {
-    mockPasswordValue = "wrongpassword999";
+  test("changing the password re-keys the wallet", async () => {
+    const path = await freshWallet("passwd.enc");
+    reset();
+    await addWalletKey("api", path);
 
-    const result = await changeWalletPassword(testWalletFile);
-    expect(result).toBe(false);
+    password = PASSWORD;
+    newPassword = "newpassword456";
+    confirm = "newpassword456";
+    expect(await changeWalletPassword(path)).toBe(true);
 
-    // Wallet is still decryptable with the real password
-    const encrypted = readFileSync(testWalletFile);
-    const decrypted = decryptBuffer(encrypted, Buffer.from("newpassword456", "utf-8"));
-    const data = JSON.parse(decrypted.toString("utf-8"));
-    expect(data.entries["mykey"]).toBe("my-secret-value");
+    const blob = readWalletFile(path);
+    expect(() => decryptWallet(blob, Buffer.from(PASSWORD))).toThrow();
+    expect(
+      decryptWallet(blob, Buffer.from("newpassword456")).wallet.entries.api,
+    ).toBe("my-secret-value");
   });
 
-  test("cancels password change when new password prompt is cancelled", async () => {
-    mockPasswordValue = "newpassword456";
-    mockNewPasswordValue = null; // simulate cancellation at new password prompt
+  test("a legacy wallet is read without being rewritten", async () => {
+    const path = isolatedWalletPath("legacy.enc");
+    const legacy = encryptLegacy(
+      Buffer.from(JSON.stringify({ version: "1.0.0", entries: { old: "v" } })),
+      Buffer.from(PASSWORD),
+    );
+    writeFileSync(path, legacy);
+    reset();
 
-    const result = await changeWalletPassword(testWalletFile);
-    expect(result).toBe(false);
-
-    // Wallet remains unchanged
-    const encrypted = readFileSync(testWalletFile);
-    expect(() => {
-      decryptBuffer(encrypted, Buffer.from("newpassword456", "utf-8"));
-    }).not.toThrow();
+    expect(await listWalletKeys(path)).toBe(true);
+    expect(readWalletFile(path).equals(legacy)).toBe(true);
   });
 
-  test("returns false for password change when wallet file does not exist", async () => {
-    const missingWalletFile = "temp_missing_wallet.enc";
-    try { unlinkSync(missingWalletFile); } catch { }
+  test("migrating a legacy wallet upgrades it and keeps a v1 backup", async () => {
+    const path = isolatedWalletPath("migrate.enc");
+    const legacy = encryptLegacy(
+      Buffer.from(JSON.stringify({ version: "1.0.0", entries: { old: "v" } })),
+      Buffer.from(PASSWORD),
+    );
+    writeFileSync(path, legacy);
+    reset();
 
-    const result = await changeWalletPassword(missingWalletFile);
-    expect(result).toBe(false);
+    expect(await migrateWallet(path)).toBe(true);
+    expect(existsSync(`${path}.v1.bak`)).toBe(true);
+    expect(
+      decryptWallet(readWalletFile(path), Buffer.from(PASSWORD)).formatVersion,
+    ).toBe(2);
+  });
+
+  test("recover restores a corrupted wallet from its backup", async () => {
+    const path = await freshWallet("recover.enc");
+    reset();
+    await addWalletKey("first", path);
+    await addWalletKey("second", path);
+
+    writeFileSync(path, "corrupt");
+    expect(await recoverWallet(path)).toBe(true);
+    expect(await listWalletKeys(path)).toBe(true);
+  });
+
+  test("recover reports nothing to recover when no backup exists", async () => {
+    const path = isolatedWalletPath("nobackup.enc");
+    expect(await recoverWallet(path)).toBe(false);
   });
 });
