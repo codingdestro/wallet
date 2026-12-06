@@ -1,6 +1,6 @@
 {
   "name": "@codingdestro/wallet",
-  "version": "0.3.4-0",
+  "version": "0.4.0",
   "description": "A Node.js CLI wallet tool template",
   "type": "module",
   "main": "./dist/index.js",
