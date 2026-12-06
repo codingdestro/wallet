@@ -1,13 +1,13 @@
-import { Command } from 'commander';
-import { listWalletKeys } from '../utils/wallet.js';
-import { userPath } from '../utils/userpath.js';
+import type { Command } from "commander";
+import { userPath } from "../storage/paths.js";
+import { listWalletKeys } from "../utils/wallet.js";
 
 export function registerListCommand(program: Command) {
   program
-    .command('list')
-    .alias('l')
-    .description('List all keys in the wallet')
-    .option('-f, --file <path>', 'Custom path for the wallet file', 'default')
+    .command("list")
+    .alias("l")
+    .description("List all keys in the wallet")
+    .option("-f, --file <path>", "Custom path for the wallet file", "default")
     .action(async (options) => {
       try {
         await listWalletKeys(userPath(options.file));
